@@ -1,0 +1,6 @@
+# Kept on your computer: not needed by the live app.
+README.md
+supabase.sql
+*.zip
+my2027-backup-*
+.DS_Store

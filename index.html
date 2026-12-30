@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#FFE4EC">
+  <title>My 2027</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎀</text></svg>">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-title" content="My 2027">
+  <!-- Fonts are a nice extra. The media/onload trick stops a slow font server from delaying the app. -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Caveat:wght@700&family=Nunito:wght@400;600;700;800&family=Pacifico&display=swap" media="print" onload="this.media='all'">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app" hidden>
+    <header class="top">
+      <h1 class="logo">My 2027 <span aria-hidden="true">🎀</span></h1>
+      <p id="subtitle"></p>
+    </header>
+    <nav class="tabs" aria-label="Main">
+      <button data-act="tab" data-tab="today"><span aria-hidden="true">🌷</span>Today</button>
+      <button data-act="tab" data-tab="journal"><span aria-hidden="true">📖</span>Journal</button>
+      <button data-act="tab" data-tab="year"><span aria-hidden="true">🗓️</span>Year</button>
+      <button data-act="tab" data-tab="insights"><span aria-hidden="true">✨</span>Insights</button>
+      <button data-act="tab" data-tab="settings"><span aria-hidden="true">🍒</span>Settings</button>
+    </nav>
+    <main id="view"></main>
+  </div>
+
+  <div id="lock" class="gate" hidden></div>
+  <div id="auth" class="gate" hidden></div>
+  <dialog id="modal"></dialog>
+  <dialog id="confirm" class="small"></dialog>
+  <div id="toast" role="status" popover="manual"></div>
+  <div id="print"></div>
+  <input type="file" id="restore" accept=".zip,.json,application/zip,application/json" hidden>
+
+  <noscript>My 2027 needs JavaScript to run.</noscript>
+  <script src="config.js"></script>
+  <script src="storage.js"></script>
+  <script src="storage-cloud.js"></script>
+  <script src="backup-zip.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

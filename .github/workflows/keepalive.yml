@@ -1,0 +1,49 @@
+# My 2027 - keep-alive. Created using Anthropic Claude.
+#
+# Free Supabase projects are paused after about a week of low activity. Once a day,
+# GitHub runs this job, which calls ping() in the database a few times. ping() writes the current time into
+# one row (heartbeat.last_ping) and can do nothing else.
+#
+# It needs two repository secrets: SUPABASE_URL and SUPABASE_ANON_KEY,
+# with the same two values as in config.js.
+name: Keep Supabase awake
+
+on:
+  schedule:
+    - cron: '15 9 * * *' # every day at 09:15 UTC
+  workflow_dispatch: # adds a "Run workflow" button in the Actions tab
+
+permissions: {} # this job needs no access to the repository
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping the database
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "::error::Add the secrets SUPABASE_URL and SUPABASE_ANON_KEY in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          # Supabase looks for a few database requests a day, so send five, spaced out.
+          for n in 1 2 3 4 5; do
+            # Three more tries if the network hiccups. "000" means no answer at all.
+            status=$(curl --silent --show-error --output reply.txt --write-out '%{http_code}' \
+              --max-time 30 --retry 3 --retry-delay 5 --retry-connrefused \
+              --request POST "${SUPABASE_URL%/}/rest/v1/rpc/ping" \
+              --header "apikey: $SUPABASE_ANON_KEY" \
+              --header "Content-Type: application/json" \
+              --data '{}') || true
+            case "$status" in
+              2??) echo "Ping $n: Supabase answered $status." ;;
+              *)
+                echo "::error::Ping failed with status $status. If the project is paused, open the Supabase dashboard and resume it."
+                cat reply.txt 2>/dev/null || true
+                exit 1 ;;
+            esac
+            sleep 3
+          done
