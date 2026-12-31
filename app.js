@@ -136,8 +136,45 @@
     return urls.get(dataUrl);
   }
   // A photo is either data on this device (ref) or a file in the cloud (path).
-  const full = (p) => esc(p.ref ? blobUrl(p.ref) : Store.photoUrl(p) || (p.thumb ? blobUrl(p.thumb) : ''));
-  const thumb = (p) => (p.thumb ? blobUrl(p.thumb) : full(p));
+  // Locked photos start as their tiny preview; data-full asks for the real one (see below).
+  const BLANK = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
+  function full(p) {
+    const url = p.ref ? blobUrl(p.ref) : Store.photoUrl(p);
+    if (url) return `src="${esc(url)}" data-path="${esc(p.path || '')}"`;
+    return `src="${p.thumb ? blobUrl(p.thumb) : BLANK}" data-full="${esc(p.path)}"`;
+  }
+  const thumb = (p) => (p.thumb ? `src="${blobUrl(p.thumb)}"` : full(p));
+
+  async function reveal(img) {
+    const path = img.dataset.full;
+    if (!path) return;
+    try {
+      const url = await Store.openPhoto(path);
+      if (img.dataset.full !== path) return;
+      img.src = url;
+      img.dataset.path = path;
+      delete img.dataset.full;
+      await img.decode().catch(() => {});
+    } catch (err) {
+      console.warn('Photo could not be opened:', err);
+    }
+  }
+  // Unlock photos when they come near the screen, not all at once.
+  const near = new IntersectionObserver((seen) => {
+    for (const s of seen) if (s.isIntersecting) { near.unobserve(s.target); reveal(s.target); }
+  }, { rootMargin: '300px' });
+  if (cloud) {
+    new MutationObserver(() => { for (const img of document.querySelectorAll('img[data-full]')) near.observe(img); })
+      .observe(document.body, { childList: true, subtree: true });
+    // Only the newest photos stay unlocked. If one went away before it was drawn, open it once more.
+    document.addEventListener('error', (ev) => {
+      const d = ev.target.dataset;
+      if (ev.target.tagName !== 'IMG' || !d.path || d.again) return;
+      d.again = '1';
+      d.full = d.path;
+      reveal(ev.target);
+    }, true);
+  }
 
   const toBlob = (canvas, q) => new Promise((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error('Could not read photo'))), 'image/jpeg', q));
   const toDataUrl = (blob) => new Promise((res, rej) => {
@@ -219,7 +256,7 @@
   }
 
   const polaroid = ({ p, e }, extra = '') => `<button class="polaroid" data-act="photo" data-id="${esc(e.id)}" data-n="${e.photos.indexOf(p)}" aria-label="Open photo from ${short(e.date)}">
-    <img src="${full(p)}" alt="" loading="lazy">${extra || `<em>${nice(e.date, { day: 'numeric', month: 'short' })}</em>`}</button>`;
+    <img ${full(p)} alt="" loading="lazy">${extra || `<em>${nice(e.date, { day: 'numeric', month: 'short' })}</em>`}</button>`;
   const gallery = (photos) => `<div class="gallery">${photos.map((x) => polaroid(x)).join('')}</div>`;
 
   function pageCard(e) {
@@ -249,7 +286,7 @@
     const quiet = new Date().getHours() >= 20 && !mine.length && !doneCount(t);
     return `
       <h2>${nice(t)}</h2>
-      ${offerCard()}${backupCard()}
+      ${offerCard()}${lockCard()}${backupCard()}
       ${quiet ? '<div class="card banner"><b>🌙 A little evening nudge</b><p>Nothing saved for today yet. One tick or one sentence is enough.</p></div>' : ''}
       <div class="duo">
         <section class="card bow"><h2>How do you feel?</h2>${moodPicker(t)}</section>
@@ -274,6 +311,15 @@
     if ((last || first) > addDays(today(), -30)) return '';
     return `<section class="card banner"><b>💾 Time for a backup</b><p>${last ? `Your last one was on ${short(last)}.` : 'You have not made one yet.'} It only takes a moment.</p>
       <div class="foot"><button class="btn" data-act="backup-later">Remind me in a week</button><button class="btn main" data-act="backup">${cloud ? 'Download everything' : 'Download backup'}</button></div></section>`;
+  }
+
+  // Pages from before passphrases existed are still readable on the server.
+  function lockCard() {
+    const n = cloud && Store.openLocks;
+    if (!n) return '';
+    return `<section class="card banner"><b>🔒 ${n === 1 ? 'One older item is' : `${n} older items are`} not locked yet</b>
+      <p>Pages and trackers saved before you had a passphrase can still be read by whoever runs this app. Download a backup first, then lock them.</p>
+      <div class="foot"><button class="btn" data-act="backup">Download everything</button><button class="btn main" data-act="lock-old">Lock them now</button></div></section>`;
   }
 
   // Shown once to a new account: bring over what was written before there was a login.
@@ -350,7 +396,7 @@
         const pic = list.find((e) => e.photos.length);
         const cls = ['day', n && 'l' + Math.ceil((n / total) * 4), d === t && 'today', d > t && 'future', pic && 'pic'].filter(Boolean).join(' ');
         const label = [short(d), n && `${n} of ${total} habits`, list.length && plural(list.length, 'memory', 'memories')].filter(Boolean).join(', ');
-        return `<button class="${cls}" data-act="day" data-date="${d}" data-k="d${d}" aria-label="${label}">${pic ? `<img src="${thumb(pic.photos[0])}" alt="" loading="lazy">` : ''}<b>${i + 1}</b>${list.length && !pic ? '<span class="dot"></span>' : ''}</button>`;
+        return `<button class="${cls}" data-act="day" data-date="${d}" data-k="d${d}" aria-label="${label}">${pic ? `<img ${thumb(pic.photos[0])} alt="" loading="lazy">` : ''}<b>${i + 1}</b>${list.length && !pic ? '<span class="dot"></span>' : ''}</button>`;
       }).join('');
       return `<section class="month"><h3>${name}</h3><div class="days">${[...'MTWTFSS'].map((c) => `<span aria-hidden="true">${c}</span>`).join('')}${'<span></span>'.repeat(blanks)}${cells}</div></section>`;
     }).join('');
@@ -442,7 +488,7 @@
     const pin = !!S.settings.pin_hash, last = lastBackup();
     return `<h2>Settings</h2><div class="duo">
       <section class="card bow"><h2>Backup</h2>
-        <p>${cloud ? 'Your memories are saved in your account. A monthly backup is still wise, in case anything happens to it. You get one ZIP file with all your photos and pages.' : 'Your memories live only in this browser on this device. Clearing browser data erases them, so download a backup every month.'}</p>
+        <p>${cloud ? 'Your memories are saved in your account. A monthly backup is still wise, in case anything happens to it. You get one ZIP file with all your photos and pages. The ZIP is not locked, so keep it private.' : 'Your memories live only in this browser on this device. Clearing browser data erases them, so download a backup every month.'}</p>
         <p class="muted" style="margin-top:8px">Last backup: ${last ? short(last) : 'never'}</p>
         <div class="foot"><button class="btn" data-act="pick-restore">Restore a backup</button>
         <button class="btn main" data-act="backup">${cloud ? 'Download everything' : 'Download backup'}</button></div></section>
@@ -451,7 +497,9 @@
         <div class="foot">${pin ? '<button class="btn danger" data-act="pin-form" data-mode="remove">Remove PIN</button><button class="btn" data-act="pin-form" data-mode="change">Change PIN</button><button class="btn main" data-act="lock-now">Lock now</button>'
           : '<button class="btn main" data-act="pin-form" data-mode="set">Set a PIN</button>'}</div></section>
       ${cloud ? `<section class="card"><h2>Account</h2><p style="overflow-wrap:anywhere">Logged in as <b>${esc(cloud.email)}</b></p>
-        <div class="foot"><button class="btn danger" data-act="wipe">Delete my account data</button><button class="btn" data-act="logout">Log out</button></div></section>` : ''}
+        <p style="margin-top:10px">🔒 Your words and photos are locked with your passphrase before they leave this device. The person who runs this app cannot read or see them.</p>
+        <p class="muted" style="margin-top:6px">They can see your email address, the dates of your pages, your moods, weekly goals and ticks (not what the trackers are called), and how many photos you have.</p>
+        <div class="foot"><button class="btn" data-act="vault" data-mode="change">Change passphrase</button><button class="btn danger" data-act="wipe">Delete my account data</button><button class="btn" data-act="logout">Log out</button></div></section>` : ''}
       ${cloud ? spaceCard() : ''}
       <section class="card unicorn"><h2>Theme</h2><p>Pink scrapbook, with bows, cherries and one very small unicorn.</p></section>
     </div>`;
@@ -461,7 +509,7 @@
     const top = photosOf(S.entries).sort((a, b) => b.p.bytes - a.p.bytes).slice(0, 10);
     return `<section class="card"><h2>Photo space</h2>${usageBar() || '<p class="muted">Your storage use could not be read just now.</p>'}
       <div class="section"><h3>Largest photos</h3>${top.map(({ p, e }) => `<div class="tracker">
-        <button data-act="photo" data-id="${esc(e.id)}" data-n="${e.photos.indexOf(p)}" aria-label="Open photo from ${short(e.date)}"><img class="mini" src="${thumb(p)}" alt="" loading="lazy"></button>
+        <button data-act="photo" data-id="${esc(e.id)}" data-n="${e.photos.indexOf(p)}" aria-label="Open photo from ${short(e.date)}"><img class="mini" ${thumb(p)} alt="" loading="lazy"></button>
         <div class="info"><b>${esc(e.title || 'Untitled page')}</b><br><span class="muted">${short(e.date)}, ${p.bytes < 1048576 ? `${Math.max(1, Math.round(p.bytes / 1024))} KB` : mb(p.bytes)}</span></div>
         <button class="btn tiny danger" data-act="photo-delete" data-id="${esc(e.id)}" data-path="${esc(p.path)}" aria-label="Delete photo from ${short(e.date)}">Delete</button></div>`).join('') || '<p class="muted">No photos yet.</p>'}</div></section>`;
   }
@@ -558,7 +606,7 @@
 
     slides(m) {
       const { p, e } = m.photos[m.at], many = m.photos.length > 1;
-      return `<div class="slide">${head(esc(e.title || 'Untitled page'))}<img src="${full(p)}" alt="Photo from ${short(e.date)}">
+      return `<div class="slide">${head(esc(e.title || 'Untitled page'))}<img ${full(p)} alt="Photo from ${short(e.date)}">
         <p class="muted">${short(e.date)}${many ? `, ${m.at + 1} of ${m.photos.length}` : ''}</p>
         ${many ? `<div class="pager" style="margin-top:10px"><button class="btn" data-act="slide" data-n="-1" data-k="s-">◀ Prev</button>
         <button class="btn" data-act="autoplay" data-k="auto">${m.timer ? '⏸ Pause' : '▶ Play'}</button>
@@ -566,7 +614,7 @@
     },
   };
 
-  const thumbs = (draft) => draft.photos.map((p, i) => `<div><img src="${thumb(p)}" alt="Photo ${i + 1}"><button type="button" data-act="photo-remove" data-n="${i}" aria-label="Remove photo ${i + 1}">✕</button></div>`).join('');
+  const thumbs = (draft) => draft.photos.map((p, i) => `<div><img ${thumb(p)} alt="Photo ${i + 1}"><button type="button" data-act="photo-remove" data-n="${i}" aria-label="Remove photo ${i + 1}">✕</button></div>`).join('');
 
   function drawPhotos(draft) {
     $('#thumbs').innerHTML = thumbs(draft);
@@ -783,12 +831,31 @@
     'import-local': async () => { await bringIn(await LocalStore.exportAll()); },
     'offer-no': () => { closeOffer(); render(); },
     logout: () => cloud.logOut(),
+    vault: (d) => showVault(d.mode),
+    'vault-back': () => openBook(),
+    async 'lock-old'() {
+      if (!(await ask('Lock your older pages, trackers and photos now? If you have not downloaded a backup yet, do that first.', 'Lock them'))) return;
+      try {
+        await withProgress('Locking your memories', (progress, signal) => Store.lockOld(progress, signal), 'Stopped. What was done so far is locked. You can continue any time.');
+        toast('Done. All your words and photos are locked. 🔒');
+      } finally {
+        await load();
+        refresh();
+      }
+    },
+    async 'copy-code'() { await navigator.clipboard.writeText($('.code').textContent); toast('Copied. Paste it somewhere safe.'); },
+    'save-code'() {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([`My 2027 recovery code\r\n\r\n${$('.code').textContent}\r\n\r\nAccount: ${cloud.email}\r\nIt opens your memories if you forget your passphrase. Keep it private.\r\n`], { type: 'text/plain' }));
+      a.download = 'my2027-recovery-code.txt';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    },
     async wipe() {
       if (!(await ask('Delete every memory, photo, mood and tracker in your account? Download a backup first if you might want them.', 'Continue'))) return;
       if (!(await ask('Last check: this deletes everything in your account on all your devices, and it cannot be undone.', 'Delete everything'))) return;
       await withProgress('Deleting your data', () => cloud.wipe());
-      await load();
-      render();
+      await openBook();
       toast('Everything in your account was deleted. Your login still works.');
     },
     retry: () => boot(),
@@ -887,6 +954,60 @@
     await openBook();
   };
 
+  // ================= passphrase =================
+  function gate(html, form) {
+    if (UI.modal) { UI.modal = null; modal.close(); }
+    $('#app').hidden = true;
+    $('#auth').innerHTML = `<form class="card bow" data-form="${form}"><h1 class="logo">My 2027</h1>${html}</form>`;
+    $('#auth').hidden = false;
+    window.scrollTo(0, 0);
+    const first = $('#auth input');
+    if (first) first.focus();
+  }
+
+  function showVault(mode) {
+    const old = (name, label) => `<label class="field">${label}<input name="${name}" type="${name === 'code' ? 'text' : 'password'}" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>`;
+    const fresh = `<label class="field">New passphrase <small>12 characters or more</small><input name="pass" type="password" required minlength="12" autocomplete="off"></label>
+      <label class="field">The same again<input name="again" type="password" required autocomplete="off"></label>`;
+    const link = (act, label) => `<button type="button" class="link" ${act}>${label}</button>`;
+    const part = {
+      new: ['Lock your diary 🔒', '<p>Choose a passphrase that only you know. It locks your words and photos, so even the person who runs this app cannot read them. Four or five random words work well. Do not reuse your login password.</p>' + fresh, 'Continue', link('data-act="logout"', 'Log out')],
+      unlock: ['Enter your passphrase', '<p>This device needs it once to open your memories. It is not your login password.</p>' + old('current', 'Passphrase'), 'Open my diary', link('data-act="vault" data-mode="recover"', 'Forgot it?') + link('data-act="logout"', 'Log out')],
+      recover: ['Use your recovery code', '<p>Enter the code you saved when you chose your passphrase, then choose a new one.</p>' + old('code', 'Recovery code') + fresh, 'Continue', link('data-act="vault" data-mode="unlock"', 'Back') + link('data-act="wipe"', 'I lost both')],
+      change: ['Change your passphrase', old('current', 'Current passphrase') + fresh, 'Continue', link('data-act="vault-back"', 'Back')],
+    }[mode];
+    gate(`<h2>${part[0]}</h2><br>${part[1]}<p class="error" role="alert"></p><button class="btn main">${part[2]}</button><div class="links">${part[3]}</div>`, 'vault');
+    $('#auth form').dataset.mode = mode;
+  }
+
+  let pending = null; // a new passphrase that is saved once the recovery code is
+  function showCode(next) {
+    pending = next;
+    gate(`<h2>Save your recovery code</h2><br><p>If you forget your passphrase, this code is the <b>only</b> way back in. Nobody can reset it for you. Any older code stops working.</p>
+      <p class="code">${esc(next.code)}</p>
+      <div class="row"><button type="button" class="btn tiny" data-act="copy-code">Copy</button><button type="button" class="btn tiny" data-act="save-code">Save as a file</button></div>
+      <label class="row"><input type="checkbox" required> <b>I saved it somewhere safe, not only on this device</b></label>
+      <p class="error" role="alert"></p><button class="btn main">Finish</button>`, 'code');
+  }
+
+  FORMS.vault = async (f, form) => {
+    const { mode } = form.dataset, fail = (t) => { $('.error', form).textContent = t; };
+    fail('');
+    if (f.pass && f.pass.value.trim().length < 12) return fail('Please use at least 12 characters.');
+    if (f.pass && f.pass.value !== f.again.value) return fail('The two new passphrases do not match.');
+    if (mode === 'unlock') return (await cloud.unlock(f.current.value)) ? openBook() : fail('That passphrase did not fit.');
+    const next = mode === 'new' ? await cloud.newVault(f.pass.value)
+      : await cloud.changePassphrase(mode === 'recover' ? 'recovery' : 'passphrase', (f.code || f.current).value, f.pass.value);
+    if (!next) return fail(mode === 'recover' ? 'That recovery code did not fit.' : 'That is not your current passphrase.');
+    showCode(next);
+  };
+  FORMS.code = async (f, form) => {
+    try { await pending.save(); } catch (err) { $('.error', form).textContent = err.message; return; }
+    pending = null;
+    await openBook();
+    toast('Your diary is locked with your passphrase. 🔒');
+  };
+
   // ================= PIN =================
   async function hashPin(pin, salt = newId(), kind = crypto.subtle ? 'sha256' : 'simple') {
     const text = salt + ':' + pin;
@@ -911,7 +1032,7 @@
   // ================= printing =================
   async function printBook() {
     const year = UI.year, w = wrapped(year), inYear = S.entries.filter((e) => e.date.startsWith(year + '-'));
-    const pics = (list) => `<div class="gallery">${list.map(({ p, e }) => `<div class="polaroid"><img src="${full(p)}" alt=""><em>${nice(e.date, { day: 'numeric', month: 'short' })}</em></div>`).join('')}</div>`;
+    const pics = (list) => `<div class="gallery">${list.map(({ p, e }) => `<div class="polaroid"><img ${full(p)} alt=""><em>${nice(e.date, { day: 'numeric', month: 'short' })}</em></div>`).join('')}</div>`;
     const months = MONTHS.map((name, m) => {
       const d = monthData(year, m);
       return d.activity || d.mood ? `<section><h2>${name}</h2>${statsFor(year, m, d)}${pics(d.photos)}</section>` : '';
@@ -920,6 +1041,8 @@
     toast('Getting your memory book ready…');
     $('#print').innerHTML = `<section class="cover"><div style="font-size:50pt">🎀</div><h1>My ${year}</h1><p>${plural(inYear.length, 'memory', 'memories')} and ${plural(w.photos.length, 'photo')}</p></section>${months}
       ${favs.length ? `<section><h2>Favorite pages</h2>${favs.map((e) => `<article><h3>${esc(e.title || 'Untitled page')}</h3><p class="muted">${nice(e.date)}</p><div class="prose">${esc(e.body)}</div>${pics(e.photos.map((p) => ({ p, e })))}</article>`).join('')}</section>` : ''}`;
+    const hidden = [...$('#print').querySelectorAll('img[data-full]')];
+    await Promise.all([1, 2, 3, 4].map(async () => { while (hidden.length) await reveal(hidden.shift()); }));
     await Promise.all([...$('#print').querySelectorAll('img')].map((i) => i.decode().catch(() => {})));
     window.print();
   }
@@ -1092,6 +1215,10 @@
     UI.status = 'loading';
     render();
     try {
+      if (cloud) {
+        const state = await cloud.vaultState();
+        if (state !== 'open') return showVault(state === 'new' ? 'new' : 'unlock');
+      }
       await load();
       if (cloud && !S.entries.length && !S.habits.length && !localStorage.getItem(offerKey())) {
         UI.offer = { found: (await LocalStore.getAll()).entries.length };

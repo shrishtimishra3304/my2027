@@ -4,3 +4,4 @@ supabase.sql
 *.zip
 my2027-backup-*
 .DS_Store
+supabase-encryption.sql

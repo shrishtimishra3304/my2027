@@ -6,8 +6,8 @@
  */
 'use strict';
 
-const CACHE = 'my2027-app-1';
-const FILES = ['./', 'index.html', 'style.css', 'config.js', 'storage.js', 'storage-cloud.js', 'backup-zip.js', 'app.js',
+const CACHE = 'my2027-app-2';
+const FILES = ['./', 'index.html', 'style.css', 'config.js', 'storage.js', 'vault.js', 'storage-cloud.js', 'backup-zip.js', 'app.js',
   'manifest.json', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 const OURS = new Set(FILES.map((f) => new URL(f, self.registration.scope).href));
 const LIBRARIES = 'https://cdn.jsdelivr.net/npm/'; // pinned versions, so they never change

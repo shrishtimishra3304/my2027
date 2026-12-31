@@ -5,6 +5,9 @@
  * are made by backup-zip.js instead of exportAll(). It also adds window.Cloud for
  * logging in and out. With an empty config.js it does nothing.
  *
+ * Words and photos are locked on this device (vault.js) before they are sent. The server
+ * sees: email, dates, moods, weekly goals, ticks, favorites, and how many photos and how big.
+ *
  * The PIN stays on this device, in the local store. The "last backup" date is kept
  * with the account, so all your devices know about it.
  */
@@ -28,6 +31,10 @@
   let google = null; // remembers the answer of googleReady()
   const links = new Map();  // photo path -> { url, at }
   const saved = new Map();  // entry id -> photos as they are stored right now
+  let key = null;           // opens and locks this person's words and photos
+  const unlocked = new Set(); // ids of pages and trackers saved before locking existed
+  const photos = new Map(); // photo path -> the photo, for openPhoto()
+  const shown = new Map();  // photo path -> an unlocked copy to show (the newest 120)
   let usage = null;         // { used, limit } in bytes, or null if it could not be read
 
   // The bar, the 8-photo limit and add_usage() are conveniences: they run on numbers the
@@ -49,6 +56,7 @@
   }
 
   // ================= errors people can understand =================
+  const SETUP = 'The database is not ready for locked memories yet. Run supabase-encryption.sql in the Supabase SQL Editor, then try again.';
   const FRIENDLY = {
     invalid_credentials: 'That email and password do not match.',
     email_not_confirmed: 'Please confirm your email first. Look for the message in your inbox or spam folder.',
@@ -60,6 +68,7 @@
     over_request_rate_limit: 'Too many tries. Please wait a few minutes.',
     email_address_invalid: 'That email address does not look right.',
     email_address_not_authorized: 'This app cannot send email to that address yet. Ask the person who runs it.',
+    PGRST205: SETUP, PGRST204: SETUP, 42703: SETUP, '42P01': SETUP,
     signup_disabled: 'New sign-ups are turned off for this app.',
   };
   function explain(err) {
@@ -120,9 +129,11 @@
     return new Blob([Uint8Array.from(atob(body), (c) => c.charCodeAt(0))], { type: head.slice(5).split(';')[0] });
   }
 
+  // Locks a photo and stores it. The photo is new (ref), or an old one that was never locked (path).
   async function upload(entryId, photo) {
-    const blob = toBlob(photo.ref);
-    const path = `${user.id}/${entryId}/${crypto.randomUUID()}.${blob.type.split('/')[1].replace('jpeg', 'jpg')}`;
+    const picture = photo.ref ? toBlob(photo.ref) : await Store.photoBlob(photo);
+    const path = `${user.id}/${entryId}/${crypto.randomUUID()}.bin`;
+    const blob = new Blob([await Vault.sealBytes(needKey(), await picture.arrayBuffer(), path)], { type: 'application/octet-stream' });
     await count('add_usage', blob.size); // refuses when the space is full
     try {
       await ok(sb.storage.from(BUCKET).upload(path, blob, { contentType: blob.type, cacheControl: '31536000' }));
@@ -132,7 +143,7 @@
       if (/row-level security/i.test(err.message)) throw explain('quota_exceeded');
       throw err;
     }
-    return { path, bytes: blob.size, ...(photo.thumb ? { thumb: photo.thumb } : {}) };
+    return { path, bytes: blob.size, enc: true, type: picture.type, ...(photo.thumb ? { thumb: photo.thumb } : {}) };
   }
 
   // Runs after the page itself is saved, so a hiccup here must not look like a failed save.
@@ -146,21 +157,54 @@
     }
   }
 
+  // ================= locking and unlocking =================
+  function needKey() {
+    if (!key) throw new Error('Your memories are locked. Refresh the page and enter your passphrase.');
+    return key;
+  }
+  const BROKEN = 'This could not be unlocked, so it was left as it is.';
+
+  async function openEntry({ secret, ...e }) {
+    if (!secret) return e;
+    try {
+      const s = await Vault.openJson(needKey(), secret, `${user.id}|entry|${e.id}`);
+      return { ...e, title: s.title, body: s.body, tags: s.tags, photos: e.photos.map((p) => ({ ...p, ...s.photos[p.path], enc: true })) };
+    } catch (err) {
+      console.warn('Page could not be unlocked:', e.id, err);
+      return { ...e, title: '🔒 This page could not be unlocked', broken: true };
+    }
+  }
+  async function openHabit({ secret, ...h }) {
+    if (!secret) return h;
+    try {
+      return { ...h, ...await Vault.openJson(needKey(), secret, `${user.id}|habit|${h.id}`) };
+    } catch (err) {
+      console.warn('Tracker could not be unlocked:', h.id, err);
+      return { ...h, broken: true };
+    }
+  }
+
   // ================= saving pages =================
   const when = (v) => (v && !isNaN(Date.parse(v)) ? v : new Date().toISOString());
 
   async function putEntry(e) {
-    const before = saved.get(e.id) || [], added = [], photos = [];
+    if (e.broken) throw new Error(BROKEN);
+    const before = saved.get(e.id) || [], added = [], list = [];
     try {
       for (const p of e.photos) {
-        if (p.path) { photos.push(p); continue; }
+        if (p.enc) { list.push(p); continue; }
         const done = await upload(e.id, p);
         added.push(done);
-        photos.push(done);
+        list.push(done);
       }
       await ok(sb.from('entries').upsert({
-        user_id: user.id, id: e.id, date: e.date, title: e.title, body: e.body, tags: e.tags, favorite: e.favorite,
-        photos, created_at: when(e.created_at), updated_at: when(e.updated_at),
+        user_id: user.id, id: e.id, date: e.date, title: '', body: '', tags: [], favorite: e.favorite,
+        secret: await Vault.sealJson(needKey(), {
+          title: e.title, body: e.body, tags: e.tags,
+          photos: Object.fromEntries(list.map((p) => [p.path, { type: p.type, ...(p.thumb ? { thumb: p.thumb } : {}) }])),
+        }, `${user.id}|entry|${e.id}`),
+        photos: list.map((p) => ({ path: p.path, bytes: p.bytes, enc: true })),
+        created_at: when(e.created_at), updated_at: when(e.updated_at),
       }, { onConflict: 'user_id,id' }));
     } catch (err) {
       // Undo the uploads, unless the connection dropped: then the page may have been
@@ -168,14 +212,24 @@
       if (!err.offline) await discard(added);
       throw err;
     }
-    saved.set(e.id, photos);
-    const keep = new Set(photos.map((p) => p.path));
+    saved.set(e.id, list);
+    unlocked.delete(e.id);
+    for (const p of list) photos.set(p.path, p);
+    const keep = new Set(list.map((p) => p.path));
     await discard(before.filter((p) => !keep.has(p.path)));
-    await sign(photos.map((p) => p.path));
-    return { ...e, photos };
+    await sign(list.map((p) => p.path));
+    return { ...e, photos: list };
   }
 
-  const habitRow = (h) => ({ user_id: user.id, id: h.id, name: h.name, emoji: h.emoji, weekly_goal: h.weekly_goal, created_at: when(h.created_at) });
+  // "locked" and the padlock are fillers: the real name and emoji are inside "secret".
+  async function habitRow(h) {
+    if (h.broken) throw new Error(BROKEN);
+    return {
+      ...openHabitRow(h), name: 'locked', emoji: '🔒',
+      secret: await Vault.sealJson(needKey(), { name: h.name, emoji: h.emoji }, `${user.id}|habit|${h.id}`),
+    };
+  }
+  const openHabitRow = (h) => ({ user_id: user.id, id: h.id, weekly_goal: h.weekly_goal, created_at: when(h.created_at) });
 
   // ================= the same interface as storage.js =================
   const Store = {
@@ -184,25 +238,73 @@
     cleanBackup: Local.cleanBackup,
     getSettings: Local.getSettings,
     saveSettings: Local.saveSettings,
-    photoUrl: (p) => (links.has(p.path) ? links.get(p.path).url : ''),
+    get openLocks() { return unlocked.size; },
+    // Something an <img> can show right now, or '' if openPhoto() has to unlock it first.
+    photoUrl: (p) => shown.get(p.path) || (!p.enc && links.has(p.path) ? links.get(p.path).url : ''),
+    async openPhoto(path) {
+      if (!shown.has(path)) {
+        const url = URL.createObjectURL(await Store.photoBlob(photos.get(path)));
+        if (shown.has(path)) URL.revokeObjectURL(url); else shown.set(path, url);
+        if (shown.size > 120) {
+          const [oldest, old] = shown.entries().next().value;
+          shown.delete(oldest);
+          URL.revokeObjectURL(old);
+        }
+      }
+      return shown.get(path);
+    },
 
     async getAll() {
-      const [habits, checks, moods, entries, settings] = await Promise.all([
-        all('habits', 'id,name,emoji,weekly_goal,created_at', 'created_at', 'id'),
+      needKey();
+      const [habitRows, checks, moods, rows, settings] = await Promise.all([
+        all('habits', 'id,name,emoji,weekly_goal,created_at,secret', 'created_at', 'id'),
         all('checks', 'habit_id,date', 'habit_id', 'date'),
         all('moods', 'date,score', 'date'),
-        all('entries', 'id,date,title,body,tags,favorite,photos,created_at,updated_at', 'date', 'id'),
+        all('entries', 'id,date,title,body,tags,favorite,photos,created_at,updated_at,secret', 'date', 'id'),
         Local.getSettings(),
         readUsage(),
       ]);
+      unlocked.clear();
+      for (const r of [...habitRows, ...rows]) if (!r.secret) unlocked.add(r.id);
+      const habits = await Promise.all(habitRows.map(openHabit)), entries = await Promise.all(rows.map(openEntry));
       await sign(entries.flatMap((e) => e.photos.map((p) => p.path)));
       saved.clear();
-      for (const e of entries) saved.set(e.id, e.photos);
+      for (const e of entries) {
+        saved.set(e.id, e.photos);
+        for (const p of e.photos) photos.set(p.path, p);
+      }
       return { habits, checks, moods, entries, settings };
     },
 
-    saveHabit: (h) => serial(() => ok(sb.from('habits').upsert(habitRow(h), { onConflict: 'user_id,id' }))),
-    deleteHabit: (id) => serial(() => ok(sb.from('habits').delete().eq('user_id', user.id).eq('id', id))),
+    saveHabit: (h) => serial(async () => {
+      await ok(sb.from('habits').upsert(await habitRow(h), { onConflict: 'user_id,id' }));
+      unlocked.delete(h.id);
+    }),
+
+    // Locks everything that was saved before locking existed. One item at a time, and an
+    // old photo is only removed once its page is saved with the locked one. So it can be
+    // stopped or cut off at any moment, and started again.
+    lockOld: (progress, signal) => serial(async () => {
+      const habits = (await all('habits', 'id,name,emoji,weekly_goal,created_at,secret', 'id')).filter((h) => !h.secret);
+      const pages = (await all('entries', 'id,date,title,body,tags,favorite,photos,created_at,updated_at,secret', 'date', 'id')).filter((e) => !e.secret);
+      const total = habits.length + pages.length;
+      let at = 0;
+      for (const h of habits) {
+        signal.throwIfAborted();
+        await ok(sb.from('habits').upsert(await habitRow(h), { onConflict: 'user_id,id' }));
+        progress(++at, total);
+      }
+      for (const e of pages) {
+        signal.throwIfAborted();
+        saved.set(e.id, e.photos);
+        await putEntry(e);
+        progress(++at, total);
+      }
+    }),
+    deleteHabit: (id) => serial(async () => {
+      await ok(sb.from('habits').delete().eq('user_id', user.id).eq('id', id));
+      unlocked.delete(id);
+    }),
 
     setCheck: (habitId, date, on) => serial(() => ok(on
       ? sb.from('checks').upsert({ user_id: user.id, habit_id: habitId, date }, { onConflict: 'user_id,habit_id,date', ignoreDuplicates: true })
@@ -215,21 +317,24 @@
     saveEntry: (e) => serial(() => putEntry(e)),
     deleteEntry: (id) => serial(async () => {
       await ok(sb.from('entries').delete().eq('user_id', user.id).eq('id', id));
-      const photos = saved.get(id) || [];
+      unlocked.delete(id);
+      const gone = saved.get(id) || [];
       saved.delete(id);
-      await discard(photos);
+      await discard(gone);
     }),
 
     // Downloads one photo through its signed link. "no-store" because a copy the page
     // already showed may not be readable from code.
     async photoBlob(p, signal) {
       await sign([p.path]);
-      const res = await fetch(Store.photoUrl(p), { signal, cache: 'no-store' });
+      if (!links.has(p.path)) throw new Error('No link for this photo');
+      const res = await fetch(links.get(p.path).url, { signal, cache: 'no-store' });
       if (!res.ok) {
         links.delete(p.path); // maybe the link expired: get a new one next time
         throw new Error('Photo download failed with status ' + res.status);
       }
-      return res.blob();
+      if (!p.enc) return res.blob();
+      return new Blob([await Vault.openBytes(needKey(), await res.arrayBuffer(), p.path)], { type: p.type || 'image/jpeg' });
     },
 
     // Merges: whatever is already in the account is skipped and stays as it is. So after
@@ -247,7 +352,7 @@
         for (let i = 0; i < rows.length; i += 500) await ok(sb.from(table).upsert(rows.slice(i, i + 500), options));
       };
       const have = new Set((await all('habits', 'id', 'id')).map((h) => h.id));
-      const habits = data.habits.map((h) => habitRow({ ...h, id: uuid(h.id) })).filter((h) => !have.has(h.id));
+      const habits = await Promise.all(data.habits.map((h) => ({ ...h, id: uuid(h.id) })).filter((h) => !have.has(h.id)).map(habitRow));
       await bulk('habits', habits, { onConflict: 'user_id,id', ignoreDuplicates: true });
       await bulk('checks', data.checks.map((c) => ({ user_id: user.id, habit_id: uuid(c.habit_id), date: c.date })),
         { onConflict: 'user_id,habit_id,date', ignoreDuplicates: true });
@@ -289,6 +394,26 @@
   // Email links can only come back to a real web address, not to a double-clicked file.
   const backHere = /^http/.test(location.protocol) ? location.origin + location.pathname : undefined;
 
+  let vault = null; // the locked keys, as stored in the database
+
+  const ready = (made, oldId) => ({
+    code: made.code,
+    async save() {
+      if (oldId) {
+        // Only replaces the very vault that was opened, never one made somewhere else since.
+        const rows = await ok(sb.from('vaults').update({ vault: made.vault }).eq('user_id', user.id).eq('vault->>id', oldId).select('user_id'));
+        if (!rows.length) throw new Error('Your account was changed on another device. Refresh the page and try again.');
+      } else {
+        const { error } = await sb.from('vaults').insert({ user_id: user.id, vault: made.vault });
+        if (error && error.code === '23505') throw new Error('A passphrase was already chosen on another device. Refresh the page and enter that one.');
+        if (error) throw explain(error);
+      }
+      vault = made.vault;
+      key = made.key;
+      await Vault.remember(user.id, vault.id, key);
+    },
+  });
+
   const Cloud = {
     get email() { return user ? user.email : ''; },
     get userId() { return user ? user.id : ''; },
@@ -328,6 +453,40 @@
       return !!user;
     },
 
+    // ---------- the passphrase ----------
+    // 'open': this device knows the key. 'locked': ask for the passphrase. 'new': none chosen yet.
+    async vaultState() {
+      if (key) return 'open';
+      const rows = await all('vaults', 'vault', 'user_id');
+      if (!rows.length) {
+        // Never start a second vault while something is locked with the first one.
+        const locked = await Promise.all(['entries', 'habits'].map((t) => all(t, 'id,secret', 'id')));
+        if (locked.flat().some((r) => r.secret)) throw new Error('Your locked key is missing from the database, so nothing was changed. Please do not save anything new, and ask for help.');
+        return 'new';
+      }
+      vault = rows[0].vault;
+      const known = await Vault.recall(user.id);
+      if (known && known.id === vault.id) { key = known.key; return 'open'; }
+      return 'locked';
+    },
+    async unlock(passphrase) {
+      const got = await Vault.open(vault, 'passphrase', passphrase);
+      if (!got) return false;
+      key = got.key;
+      await Vault.remember(user.id, vault.id, key);
+      return true;
+    },
+    // Each of these gives { code, save }: show the recovery code first, then call save().
+    newVault: async (passphrase) => ready(await Vault.make(passphrase), null),
+    // proof is the current passphrase or the recovery code. Gives null when it is wrong.
+    async changePassphrase(kind, proof, passphrase) {
+      const rows = await all('vaults', 'vault', 'user_id'); // it may have changed on another device
+      if (!rows.length) throw new Error('Your account was changed on another device. Refresh the page and try again.');
+      vault = rows[0].vault;
+      const got = await Vault.open(vault, kind, proof);
+      return got && ready(await Vault.make(passphrase, got), vault.id);
+    },
+
     // Returns true if logged in straight away, false if the email must be confirmed first.
     async signUp(email, password) {
       const data = await ok(sb.auth.signUp({ email, password, options: { emailRedirectTo: backHere } }));
@@ -350,6 +509,7 @@
     withGoogle: () => ok(sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: backHere, queryParams: { prompt: 'select_account' } } })),
     async logOut() {
       await line; // let unfinished saves finish
+      await Vault.forget(user.id);
       await sb.auth.signOut({ scope: 'local' });
       location.reload();
     },
@@ -373,10 +533,11 @@
       const files = [];
       for (const folder of await list(user.id)) files.push(...await list(folder));
       for (let i = 0; i < files.length; i += 100) await ok(box.remove(files.slice(i, i + 100)));
-      for (const table of ['entries', 'checks', 'moods', 'habits']) await ok(sb.from(table).delete().eq('user_id', user.id));
+      for (const table of ['entries', 'checks', 'moods', 'habits', 'vaults']) await ok(sb.from(table).delete().eq('user_id', user.id));
       await count('sub_usage', Number.MAX_SAFE_INTEGER);
-      saved.clear();
-      links.clear();
+      await Vault.forget(user.id);
+      key = vault = null;
+      for (const m of [saved, links, photos, shown]) m.clear();
     }),
   };
 
